@@ -14,7 +14,7 @@ var __export = (target, all) => {
 };
 
 // plugin.ts
-import { randomUUID } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { existsSync as existsSync2, readFileSync } from "node:fs";
 import { dirname, join as join2 } from "node:path";
@@ -234,23 +234,28 @@ function childTransport(cmd, args, env) {
   });
   let lineCb = null;
   let exitCb = null;
-  let buf = "";
-  const feed = (chunk) => {
-    buf += chunk;
-    let idx;
-    while ((idx = buf.indexOf(`
+  const makeFeeder = () => {
+    let buf = "";
+    return (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf(`
 `)) >= 0) {
-      const line = buf.slice(0, idx).replace(/\r$/, "");
-      buf = buf.slice(idx + 1);
-      if (line.trim() && lineCb)
-        lineCb(line);
-    }
+        const line = buf.slice(0, idx).replace(/\r$/, "");
+        buf = buf.slice(idx + 1);
+        if (line.trim() && lineCb)
+          lineCb(line);
+      }
+    };
   };
+  const feedOut = makeFeeder();
+  const feedErr = makeFeeder();
   child.stdout.setEncoding("utf8");
-  child.stdout.on("data", feed);
+  child.stdout.on("data", feedOut);
   child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (d) => feed(d));
+  child.stderr.on("data", (d) => feedErr(d));
   child.on("exit", (code) => exitCb?.(code ?? null));
+  child.on("error", () => exitCb?.(-1));
   return {
     write: (line) => child.stdin.write(line + `
 `),
@@ -277,6 +282,8 @@ class McpClient {
   opts;
   crashed = false;
   serverTools = [];
+  serverToolSchemas = {};
+  schemasAdvertised = false;
   serverInfo = null;
   constructor(transport, opts) {
     this.transport = transport;
@@ -324,7 +331,13 @@ class McpClient {
       }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
-      this.transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      try {
+        this.transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
   notify(method) {
@@ -342,6 +355,22 @@ class McpClient {
     this.notify("notifications/initialized");
     const tools = await this.request("tools/list", {}, timeoutMs);
     this.serverTools = Array.isArray(tools?.tools) ? tools.tools.map((t) => String(t?.name ?? "")).filter(Boolean) : [];
+    this.serverToolSchemas = {};
+    this.schemasAdvertised = false;
+    for (const t of tools?.tools ?? []) {
+      const name = String(t?.name ?? "");
+      if (!name)
+        continue;
+      const schema = t?.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : undefined;
+      this.serverToolSchemas[name] = schema;
+      if (schema)
+        this.schemasAdvertised = true;
+    }
+  }
+  supportsSessionParam(tool) {
+    const schema = this.serverToolSchemas[tool];
+    const props = schema?.properties;
+    return !!props && typeof props === "object" && "session" in props;
   }
   missingTools(required) {
     return required.filter((t) => !this.serverTools.includes(t));
@@ -504,11 +533,24 @@ class ComputerSession {
   client = null;
   startPromise = null;
   queue = Promise.resolve();
+  closed = false;
+  closePromise = null;
   invocation;
   sessionId;
   deps;
   opts;
-  sticky = null;
+  shared;
+  ownerID;
+  lifecycleActive = false;
+  revision = 0;
+  target = null;
+  get sticky() {
+    return this.target;
+  }
+  set sticky(value) {
+    this.target = value;
+    this.revision++;
+  }
   restarted = false;
   restartReason = "crash";
   snapshots = new Map;
@@ -531,14 +573,23 @@ class ComputerSession {
     return this.driverPid;
   }
   async ensureStarted() {
+    if (this.closed)
+      throw new Error("plugin is closing");
+    if (this.startPromise && this.client && !this.client.crashed)
+      return this.startPromise;
     if (this.client && !this.client.crashed)
       return;
     if (this.client?.crashed)
       this.startPromise = null;
     if (!this.startPromise) {
       const client = this.spawn();
+      this.client = client;
       this.startPromise = (async () => {
         await client.initialize();
+        if (this.closed) {
+          client.dispose();
+          throw new Error("plugin closed during initialization");
+        }
         const missing = client.missingTools(REQUIRED_TOOLS);
         if (missing.length) {
           client.dispose();
@@ -561,12 +612,18 @@ class ComputerSession {
     await this.startPromise;
   }
   async call(tool, args, timeoutMs) {
+    if (this.shared)
+      return this.shared.call(this, tool, args, timeoutMs);
     const run = this.queue.then(() => this.doCall(tool, args, timeoutMs), () => this.doCall(tool, args, timeoutMs));
     this.queue = run.catch(() => {});
     return run;
   }
   async doCall(tool, args, timeoutMs) {
+    if (this.closed)
+      throw new Error("plugin is closing");
     await this.ensureStarted();
+    if (this.closed)
+      throw new Error("plugin is closing");
     try {
       const res = await this.client.call(tool, args, timeoutMs);
       const ended = sessionEndedRefusal(res);
@@ -592,6 +649,7 @@ class ComputerSession {
     }
   }
   invalidateTarget() {
+    this.lifecycleActive = false;
     this.sticky = null;
     this.snapshots.clear();
     this.dedup.clear();
@@ -608,6 +666,7 @@ class ComputerSession {
     }
     this.snapshots.delete(windowId);
     this.snapshots.set(windowId, { snapshotId, tokens });
+    this.revision++;
     while (this.snapshots.size > SNAPSHOT_LRU) {
       const oldest = this.snapshots.keys().next().value;
       if (oldest === undefined)
@@ -640,20 +699,40 @@ class ComputerSession {
   }
   recordZoom(windowId, region) {
     this.lastZoom = { windowId, region };
+    this.revision++;
   }
   zoomContextFor(windowId) {
     return this.lastZoom && this.lastZoom.windowId === windowId ? this.lastZoom.region : null;
   }
   dispose() {
-    const client = this.client;
-    this.startPromise = null;
-    this.client = null;
-    this.invalidateTarget();
-    if (client && !client.crashed && !client.disposed) {
-      client.call("end_session", {}, 1e4).catch(() => {}).finally(() => client.dispose());
-      return;
+    if (this.closePromise)
+      return this.closePromise;
+    this.closed = true;
+    if (this.shared) {
+      this.shared.manager.handleDeleted({ sessionID: this.ownerID, seq: 0 });
+      return this.closePromise = this.shared.manager.enqueueDirect(async () => {}).catch(() => {});
     }
-    client?.dispose();
+    const client = this.client;
+    this.closePromise = (async () => {
+      let timer;
+      try {
+        await Promise.race([
+          this.queue.then(async () => {
+            if (client && !client.crashed && !client.disposed)
+              await client.call("end_session", {}, 1e4);
+          }),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 1e4);
+          })
+        ]);
+      } catch {} finally {
+        if (timer)
+          clearTimeout(timer);
+        client?.dispose();
+        this.invalidateTarget();
+      }
+    })();
+    return this.closePromise;
   }
 }
 function targetRefusal(sticky, requestedApp) {
@@ -661,6 +740,699 @@ function targetRefusal(sticky, requestedApp) {
   if (mismatch === null)
     return null;
   return `input_target_mismatch: this action would go to the current target ${JSON.stringify(mismatch)}, not ${JSON.stringify(requestedApp)} — input always hits the sticky target from the last capture/focus_app. Call capture(app=...) or focus_app first, then retry.`;
+}
+
+// src/shared-driver.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID as randomUUID2 } from "node:crypto";
+
+// src/lifecycle.ts
+import { randomUUID } from "node:crypto";
+
+// src/event-correlator.ts
+class ExecutionCorrelator {
+  sessions = new Map;
+  waiters = new Map;
+  terminals = [];
+  deletions = [];
+  disconnected = null;
+  state(id) {
+    let state = this.sessions.get(id);
+    if (!state) {
+      state = { last: 0, gap: false, open: null, messages: new Map, deleted: false };
+      this.sessions.set(id, state);
+    }
+    return state;
+  }
+  registerPending(sessionID, messageID) {
+    if (sessionID && messageID)
+      this.state(sessionID);
+  }
+  lookup(id, message) {
+    if (this.disconnected)
+      return { status: "reduced", reason: this.disconnected };
+    const state = this.state(id);
+    if (state.deleted)
+      return { status: "reduced", reason: "session deleted" };
+    const span = state.messages.get(message);
+    if (span)
+      return span.reliable ? { status: "matched", executionKey: span.key, seq: span.seq } : { status: "reduced", reason: "durable seq gap inside this span" };
+    if (state.gap)
+      return { status: "reduced", reason: "durable seq gap observed" };
+    return null;
+  }
+  correlate(sessionID, messageID, timeoutMs = 2000) {
+    const found = this.lookup(sessionID, messageID);
+    if (found)
+      return Promise.resolve(found);
+    return new Promise((resolve) => {
+      const pending = this.waiters.get(sessionID) ?? new Set;
+      this.waiters.set(sessionID, pending);
+      const waiter = { messageID, settle: (result) => {
+        clearTimeout(timer);
+        pending.delete(waiter);
+        resolve(result);
+      } };
+      const timer = setTimeout(() => waiter.settle(this.lookup(sessionID, messageID) ?? (this.state(sessionID).last === 0 ? { status: "reduced", reason: "no host events observed for this session" } : { status: "timeout" })), timeoutMs);
+      pending.add(waiter);
+    });
+  }
+  observe(event) {
+    if (!event || typeof event !== "object" || this.disconnected)
+      return;
+    const e = event;
+    if (typeof e.type !== "string")
+      return;
+    const id = e.data?.sessionID ?? e.durable?.aggregateID;
+    const seq = e.durable?.seq;
+    if (typeof id !== "string" || !id || e.durable?.aggregateID !== id || typeof seq !== "number" || !Number.isSafeInteger(seq))
+      return;
+    const state = this.state(id);
+    if (state.deleted || seq <= state.last)
+      return;
+    if (state.last && seq !== state.last + 1) {
+      state.gap = true;
+      if (state.open)
+        state.open.reliable = false;
+    }
+    state.last = seq;
+    if ((e.type.startsWith("session.execution.") || e.type === "session.step.started" || e.type === "session.deleted") && e.data?.sessionID !== id) {
+      state.gap = true;
+      if (state.open)
+        state.open.reliable = false;
+      return;
+    }
+    if (e.type === "session.execution.started") {
+      if (typeof e.id !== "string" || !e.id) {
+        if (state.open)
+          state.open.reliable = false;
+        state.open = null;
+        state.gap = true;
+      } else {
+        if (state.open)
+          state.open.reliable = false;
+        state.open = { key: e.id, seq, reliable: true };
+        state.gap = false;
+      }
+    } else if (e.type === "session.step.started" && typeof e.data?.assistantMessageID === "string") {
+      if (state.open)
+        state.messages.set(e.data.assistantMessageID, state.open);
+      else
+        this.settle(id, e.data.assistantMessageID, { status: "reduced", reason: "step without an observed execution start" });
+    } else if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(e.type)) {
+      const span = state.open;
+      const notice = { sessionID: id, kind: e.type.split(".").at(-1), executionKey: span?.key ?? null, seq, reliable: !!span?.reliable && !state.gap };
+      state.open = null;
+      for (const cb of this.terminals)
+        cb(notice);
+    } else if (e.type === "session.deleted") {
+      state.deleted = true;
+      for (const cb of this.deletions)
+        cb({ sessionID: id, seq });
+    }
+    for (const waiter of [...this.waiters.get(id) ?? []]) {
+      const result = this.lookup(id, waiter.messageID);
+      if (result)
+        waiter.settle(result);
+    }
+  }
+  settle(id, message, result) {
+    for (const waiter of [...this.waiters.get(id) ?? []])
+      if (waiter.messageID === message)
+        waiter.settle(result);
+  }
+  onTerminal(cb) {
+    this.terminals.push(cb);
+  }
+  onDeleted(cb) {
+    this.deletions.push(cb);
+  }
+  diagnostic(id) {
+    const state = this.sessions.get(id);
+    const reason = this.disconnected ?? (state?.deleted ? "session deleted" : state?.gap ? "durable seq gap observed" : !state?.last ? "no host events observed for this session yet" : !state.open && !state.messages.size ? "no execution start observed" : null);
+    return { reduced: reason !== null, reason };
+  }
+  abortAll(reason) {
+    this.disconnected = reason;
+    for (const pending of this.waiters.values())
+      for (const waiter of [...pending])
+        waiter.settle({ status: "reduced", reason });
+  }
+}
+
+// src/lifecycle.ts
+var QUEUE_TIMEOUT_MS = 30000;
+var CLOSE_DEADLINE_MS = 1e4;
+var CORRELATION_WAIT_MS = 2000;
+
+class LifecycleManager {
+  correlator = new ExecutionCorrelator;
+  legacyEvents = false;
+  deletedOwners = new Set;
+  owners = new Map;
+  items = [];
+  pumping = false;
+  tombstones = new Set;
+  pendingCleanup = new Set;
+  retiredOwners = new Set;
+  state = "OPEN";
+  closePromise = null;
+  leaseSeq = 0;
+  now;
+  log;
+  cleanupFindings = [];
+  reportCleanup(line) {
+    this.cleanupFindings.push(line);
+    if (this.cleanupFindings.length > 20)
+      this.cleanupFindings.shift();
+    this.log?.(line);
+  }
+  backend;
+  constructor(backend, deps = {}) {
+    this.backend = backend;
+    this.now = deps.now ?? (() => Date.now());
+    this.log = deps.log;
+  }
+  ensureOwner(sessionID, handle) {
+    if (!sessionID || this.deletedOwners.has(sessionID) || this.state !== "OPEN")
+      return null;
+    let rec = this.owners.get(sessionID);
+    if (!rec) {
+      rec = { sessionID, label: `cu-${randomUUID()}`, handle, activeExecution: null };
+      this.owners.set(sessionID, rec);
+    }
+    return rec;
+  }
+  owner(sessionID) {
+    return sessionID ? this.owners.get(sessionID) ?? null : null;
+  }
+  registerExecution(sessionID, messageID) {
+    if (!sessionID || !messageID)
+      return;
+    this.correlator.registerPending(sessionID, messageID);
+  }
+  isTombstoned(executionKey) {
+    return this.tombstones.has(executionKey);
+  }
+  async admit(sessionID, messageID, work, opts = {}) {
+    if (this.state !== "OPEN")
+      throw new Error(`plugin is ${this.state.toLowerCase()}; no further operations are admitted`);
+    if (!sessionID)
+      throw new Error("missing_session_id: no usable host session identity (fail closed)");
+    if (!messageID)
+      throw new Error("missing_message_id: no host message identity to correlate (fail closed)");
+    const owner = this.owners.get(sessionID);
+    if (!owner)
+      throw new Error("missing_session_id: no owner state for this host session (fail closed)");
+    if (opts.signal?.aborted)
+      throw new Error("cancelled before admission");
+    const joined = this.legacyEvents ? { status: "matched", executionKey: `legacy:${sessionID}`, seq: 0 } : await this.correlator.correlate(sessionID, messageID, CORRELATION_WAIT_MS);
+    const executionKey = this.expectJoin(joined, messageID);
+    if (this.state !== "OPEN")
+      throw new Error("plugin closed while waiting for correlation");
+    if (this.tombstones.has(executionKey))
+      throw new Error(`execution_ended: ${executionKey} is closed to further work`);
+    if (opts.signal?.aborted)
+      throw new Error("cancelled before admission");
+    const lease = { id: ++this.leaseSeq };
+    const result = await new Promise((resolve, reject) => {
+      const item = {
+        run: async () => {
+          if (opts.signal?.aborted)
+            throw new Error("cancelled before admission");
+          if (!this.legacyEvents) {
+            const current = await this.correlator.correlate(sessionID, messageID, 0);
+            if (this.expectJoin(current, messageID) !== executionKey)
+              throw new Error("stale_execution: correlation changed while queued");
+          }
+          const seq = joined.status === "matched" ? joined.seq : 0;
+          if (seq < (owner.latestAdmittedSeq ?? 0))
+            throw new Error("execution_ended: older execution cannot replace a newer admitted lifecycle");
+          owner.latestAdmittedSeq = seq;
+          return this.runInsideSlot(owner, executionKey, work, lease);
+        },
+        resolve,
+        reject,
+        lease,
+        done: false,
+        ...opts.signal ? { signal: opts.signal } : {},
+        deadlineAt: this.now() + (opts.queueTimeoutMs ?? QUEUE_TIMEOUT_MS)
+      };
+      item.timer = setTimeout(() => {
+        if (item.done)
+          return;
+        item.done = true;
+        this.dropItem(item);
+        reject(new Error("queue_timeout: the desktop-operation slot stayed busy for 30s"));
+      }, opts.queueTimeoutMs ?? QUEUE_TIMEOUT_MS);
+      item.timer.unref?.();
+      this.items.push(item);
+      this.pump();
+    });
+    return result;
+  }
+  enqueueDirect(run, cleanup = false) {
+    if (this.state !== "OPEN")
+      return Promise.reject(new Error(`plugin is ${this.state.toLowerCase()}; no further operations are admitted`));
+    const lease = { id: ++this.leaseSeq };
+    return new Promise((resolve, reject) => {
+      const item = {
+        run: () => run(),
+        resolve: (v) => resolve(v),
+        reject,
+        lease,
+        done: false,
+        deadlineAt: cleanup ? Infinity : this.now() + QUEUE_TIMEOUT_MS
+      };
+      if (!cleanup) {
+        item.timer = setTimeout(() => {
+          if (item.done)
+            return;
+          item.done = true;
+          this.dropItem(item);
+          reject(new Error("queue_timeout: the desktop-operation slot stayed busy for 30s"));
+        }, QUEUE_TIMEOUT_MS);
+        item.timer.unref?.();
+      }
+      this.items.push(item);
+      this.pump();
+    });
+  }
+  currentLease() {
+    return this.inSlotLease;
+  }
+  inSlotLease = null;
+  handleTerminal(notice) {
+    if (this.state !== "OPEN")
+      return;
+    if (notice.executionKey === null || !notice.reliable) {
+      this.log?.(`terminal ${notice.kind} on ${notice.sessionID} is reduced (unobserved span or seq gap); cleanup skipped`);
+      return;
+    }
+    this.tombstones.add(notice.executionKey);
+    const owner = this.owners.get(notice.sessionID);
+    if (!owner)
+      return;
+    if (owner.activeExecution !== notice.executionKey)
+      return;
+    this.enqueueOwnerCleanup(owner, notice.executionKey);
+  }
+  handleDeleted(notice) {
+    this.deletedOwners.add(notice.sessionID);
+    const owner = this.owners.get(notice.sessionID);
+    if (!owner)
+      return;
+    if (owner.activeExecution)
+      this.tombstones.add(owner.activeExecution);
+    this.retiredOwners.add(owner);
+    if (owner.activeExecution)
+      this.enqueueOwnerCleanup(owner, owner.activeExecution);
+    this.owners.delete(notice.sessionID);
+  }
+  enqueueOwnerCleanup(owner, executionKey) {
+    const dedupeKey = `${owner.sessionID}#${executionKey}`;
+    if (this.pendingCleanup.has(dedupeKey))
+      return;
+    this.pendingCleanup.add(dedupeKey);
+    this.enqueueDirect(async () => {
+      try {
+        this.pendingCleanup.delete(dedupeKey);
+        if (owner.activeExecution !== executionKey)
+          return;
+        owner.activeExecution = null;
+        const wasActive = owner.handle.lifecycleActive !== false;
+        owner.handle.invalidateTarget();
+        if (wasActive && this.backend?.isAlive()) {
+          await this.backend.call("end_session", { session: owner.label }, 1e4);
+        }
+      } catch (err) {
+        this.reportCleanup(`cleanup for ${owner.sessionID} failed: ${err.message}`);
+        this.pendingCleanup.delete(dedupeKey);
+      }
+    }, true).catch((error) => {
+      this.pendingCleanup.delete(dedupeKey);
+      this.log?.(`cleanup cancelled for ${owner.sessionID}: ${String(error)}`);
+    });
+  }
+  close(deadlineMs = CLOSE_DEADLINE_MS) {
+    if (this.closePromise)
+      return this.closePromise;
+    this.state = "CLOSING";
+    this.closePromise = this.doClose(deadlineMs);
+    return this.closePromise;
+  }
+  async doClose(deadlineMs) {
+    const startedAt = this.now();
+    const budgetLeft = () => Math.max(1, deadlineMs - (this.now() - startedAt));
+    this.correlator.abortAll("plugin closed");
+    for (const item of this.items) {
+      if (!item.done) {
+        item.done = true;
+        item.timer && clearTimeout(item.timer);
+        item.reject(new Error("cancelled: plugin is closing"));
+      }
+    }
+    this.items = [];
+    const wallDeadline = Date.now() + deadlineMs;
+    let poll;
+    let deadline;
+    const drain = this.pumping ? new Promise((resolve) => {
+      poll = setInterval(() => {
+        if (!this.pumping)
+          resolve();
+      }, 5);
+    }) : Promise.resolve();
+    try {
+      await Promise.race([drain, new Promise((resolve) => {
+        deadline = setTimeout(resolve, deadlineMs);
+      })]);
+    } finally {
+      if (poll)
+        clearInterval(poll);
+      if (deadline)
+        clearTimeout(deadline);
+    }
+    if (this.backend?.isAlive()) {
+      for (const owner of [...this.owners.values(), ...this.retiredOwners]) {
+        if (Date.now() >= wallDeadline || this.now() - startedAt >= deadlineMs)
+          break;
+        if (!owner.activeExecution || owner.handle.lifecycleActive === false)
+          continue;
+        let timer;
+        try {
+          await Promise.race([
+            this.backend.call("end_session", { session: owner.label }, Math.min(5000, budgetLeft())),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, Math.max(1, Math.min(budgetLeft(), wallDeadline - Date.now())));
+            })
+          ]);
+        } catch (error) {
+          this.reportCleanup(`final cleanup for ${owner.sessionID} failed: ${String(error)}`);
+        } finally {
+          if (timer)
+            clearTimeout(timer);
+        }
+      }
+    }
+    this.backend?.kill();
+    for (const owner of this.owners.values())
+      owner.handle.invalidateTarget();
+    this.owners.clear();
+    this.retiredOwners.clear();
+    this.state = "CLOSED";
+  }
+  diagnostic(sessionID) {
+    const d = this.legacyEvents ? { reduced: true, reason: "v1 has no reliable execution correlation; deletion/unload cleanup only" } : sessionID ? this.correlator.diagnostic(sessionID) : { reduced: true, reason: "execution cleanup requires an observed durable span and exact message correlation" };
+    return { state: this.state, ...d, cleanupFindings: [...this.cleanupFindings] };
+  }
+  async runInsideSlot(owner, executionKey, work, lease) {
+    if (this.state !== "OPEN")
+      throw new Error("plugin closed before the operation started");
+    if (this.tombstones.has(executionKey))
+      throw new Error(`execution_ended: ${executionKey} closed before admission`);
+    if (!this.owners.has(owner.sessionID))
+      throw new Error("stale_owner: the host session was deleted");
+    if (owner.activeExecution && owner.activeExecution !== executionKey) {
+      const elder = owner.activeExecution;
+      this.tombstones.add(elder);
+      owner.activeExecution = null;
+      const wasActive = owner.handle.lifecycleActive !== false;
+      owner.handle.invalidateTarget();
+      if (wasActive && this.backend?.isAlive()) {
+        try {
+          await this.backend.call("end_session", { session: owner.label }, 1e4);
+        } catch (err) {
+          this.reportCleanup(`retirement of ${elder} for ${owner.sessionID} failed: ${err.message}`);
+        }
+      }
+    }
+    if (this.state !== "OPEN" || this.tombstones.has(executionKey) || this.owners.get(owner.sessionID) !== owner)
+      throw new Error("execution_ended: execution closed during lifecycle retirement");
+    owner.activeExecution = executionKey;
+    this.inSlotLease = lease;
+    try {
+      return await work(lease);
+    } finally {
+      this.inSlotLease = null;
+    }
+  }
+  expectJoin(joined, messageID) {
+    if (joined.status === "matched")
+      return joined.executionKey;
+    const reason = joined.status === "reduced" ? joined.reason : "no host events correlated in time";
+    throw new Error(`un correlated_execution: ${messageID} — ${reason}; dispatch fails closed (computer_status still works)`);
+  }
+  dropItem(item) {
+    const i = this.items.indexOf(item);
+    if (i >= 0)
+      this.items.splice(i, 1);
+  }
+  pump() {
+    if (this.pumping)
+      return;
+    this.pumping = true;
+    (async () => {
+      while (this.items.length) {
+        const item = this.items[0];
+        this.items.shift();
+        if (item.done)
+          continue;
+        item.timer && clearTimeout(item.timer);
+        if (this.now() >= item.deadlineAt) {
+          item.done = true;
+          item.reject(new Error("queue_timeout: admission deadline elapsed"));
+          continue;
+        }
+        if (item.signal?.aborted) {
+          item.done = true;
+          item.reject(new Error("cancelled while queued"));
+          continue;
+        }
+        if (this.state !== "OPEN") {
+          item.done = true;
+          item.reject(new Error("cancelled: plugin is closing"));
+          continue;
+        }
+        try {
+          const value = await item.run();
+          item.done = true;
+          item.resolve(value);
+        } catch (err) {
+          item.done = true;
+          item.reject(err);
+        }
+      }
+      this.pumping = false;
+    })();
+  }
+}
+
+// src/shared-driver.ts
+class SharedDriver {
+  manager;
+  client = null;
+  starting = null;
+  closed = false;
+  handles = new Map;
+  lease = new AsyncLocalStorage;
+  prefix = `cu-${randomUUID2()}`;
+  pid;
+  invalidatedClient = null;
+  invocation;
+  deps;
+  opts;
+  constructor(invocation, deps = {}, opts = {}) {
+    this.invocation = invocation;
+    this.deps = deps;
+    this.opts = opts;
+    this.manager = new LifecycleManager({
+      call: async (tool, args, timeout) => {
+        if (!this.isAlive())
+          return;
+        const result = await this.client.call(tool, args, timeout);
+        if (result.isError)
+          throw new Error(JSON.stringify(result.structured ?? result.content));
+        return result;
+      },
+      isAlive: () => this.isAlive(),
+      kill: () => this.kill()
+    }, deps);
+    this.manager.correlator.onTerminal((notice) => this.manager.handleTerminal(notice));
+    this.manager.correlator.onDeleted((notice) => {
+      this.manager.handleDeleted(notice);
+      this.handles.delete(notice.sessionID);
+    });
+  }
+  owner(id) {
+    if (!id?.trim())
+      throw new Error("missing_session_id: desktop control requires a host session identity");
+    if (this.closed)
+      throw new Error("plugin is closing");
+    let handle = this.handles.get(id);
+    if (!handle) {
+      handle = new ComputerSession(this.invocation, `${this.prefix}-${this.handles.size}`, this.deps, this.opts);
+      handle.shared = this;
+      handle.ownerID = id;
+      if (!this.manager.ensureOwner(id, handle))
+        throw new Error("stale_owner: host session was deleted");
+      this.handles.set(id, handle);
+    }
+    return handle;
+  }
+  useLegacyEvents() {
+    this.manager.legacyEvents = true;
+  }
+  register(id, message) {
+    this.manager.registerExecution(id, message);
+  }
+  operation(handle, message, signal, work) {
+    return this.manager.admit(handle.ownerID, message, (lease) => this.lease.run(lease, async () => {
+      if (this.client?.crashed)
+        this.invalidateCrash();
+      return work();
+    }), { signal });
+  }
+  isAlive() {
+    return !!this.client && !this.client.crashed && !this.client.disposed;
+  }
+  currentDriverPid() {
+    return this.pid;
+  }
+  async connect() {
+    if (this.closed)
+      throw new Error("plugin is closing");
+    if (this.starting)
+      return this.starting;
+    if (this.isAlive())
+      return this.client;
+    if (this.client?.crashed)
+      this.invalidateCrash();
+    if (!this.starting) {
+      const transport = (this.deps.spawnTransport ?? childTransport)(this.invocation.command, this.invocation.args, TELEMETRY_ENV);
+      this.pid = transport.pid?.();
+      const client = new McpClient(transport, { name: "opencode-computer-use", version: "0.5.1" });
+      this.client = client;
+      this.starting = (async () => {
+        await client.initialize();
+        if (this.closed)
+          throw new Error("plugin closed during driver initialization");
+        const missing = client.missingTools(REQUIRED_TOOLS);
+        if (missing.length)
+          throw new Error(`cua-driver lacks required MCP tools: ${missing.join(", ")}`);
+        for (const name of ["start_session", "end_session"]) {
+          if (!client.supportsSessionParam(name))
+            throw new Error(`cua-driver ${name} does not advertise named session support`);
+        }
+        return client;
+      })().catch((error) => {
+        client.dispose();
+        throw error;
+      }).finally(() => {
+        this.starting = null;
+      });
+    }
+    return this.starting;
+  }
+  call(handle, tool, args, timeout) {
+    const work = () => this.dispatch(handle, tool, args, timeout);
+    const lease = this.lease.getStore();
+    const guarded = async () => {
+      try {
+        return await work();
+      } catch (error) {
+        if (this.client?.crashed)
+          this.invalidateCrash();
+        throw error;
+      }
+    };
+    return lease && lease === this.manager.currentLease() ? guarded() : this.manager.enqueueDirect(guarded);
+  }
+  async dispatch(handle, tool, args, timeout) {
+    if (this.closed)
+      throw new Error("plugin is closing");
+    const owner = this.manager.owner(handle.ownerID);
+    if (!owner || owner.handle !== handle)
+      throw new Error("stale_owner: host session deleted");
+    const revision = handle.revision;
+    const client = await this.connect();
+    if (revision !== handle.revision && !["get_window_state", "get_desktop_state", "list_apps", "list_windows", "get_cursor_position"].includes(tool))
+      throw new Error("stale_target: driver changed before dispatch; capture again");
+    if (this.closed)
+      throw new Error("plugin is closing");
+    if (!handle.lifecycleActive) {
+      const started = await client.call("start_session", { session: owner.label }, 1e4);
+      if (started.isError)
+        throw new Error(`start_session refused: ${JSON.stringify(started.structured ?? started.content)}`);
+      handle.lifecycleActive = true;
+      if (this.closed)
+        throw new Error("plugin closed during lifecycle start");
+      if (client.serverTools.includes("set_agent_cursor_enabled") && client.supportsSessionParam("set_agent_cursor_enabled")) {
+        await client.call("set_agent_cursor_enabled", { session: owner.label, enabled: this.opts.agentCursor === true }, 1e4);
+      }
+    }
+    if (this.closed)
+      throw new Error("plugin closed before dispatch");
+    const { session: _ignored, ...safeArgs } = args;
+    const addressed = client.supportsSessionParam(tool) ? { ...safeArgs, session: owner.label } : safeArgs;
+    try {
+      const result = await client.call(tool, addressed, timeout);
+      if (sessionEndedRefusal(result) === null)
+        return result;
+      const namedWasActive = handle.lifecycleActive;
+      handle.invalidateTarget();
+      handle.lifecycleActive = namedWasActive;
+      if (this.closed)
+        throw new Error("plugin closed before session recovery");
+      const revival = await client.call("start_session", client.supportsSessionParam(tool) ? { session: owner.label } : {}, 1e4);
+      if (revival.isError)
+        return revival;
+      handle.lifecycleActive = true;
+      handle.restarted = true;
+      handle.restartReason = "session-ended";
+      if (this.closed)
+        throw new Error("plugin closed before recovery retry");
+      const retried = await client.call(tool, addressed, timeout);
+      if (sessionEndedRefusal(retried) !== null)
+        throw new Error("cua-driver refused again with session_ended after one retry");
+      return retried;
+    } catch (error) {
+      if (client.crashed)
+        this.invalidateCrash();
+      throw error;
+    }
+  }
+  async health() {
+    if (!this.isAlive())
+      return { running: false, lifecycle: "lazy; no driver process" };
+    return this.manager.enqueueDirect(async () => {
+      try {
+        const result = await this.client.call("health_report", {}, 1e4);
+        return { ...result.structured ?? {}, ...result.isError ? { degraded: result.content } : {} };
+      } catch (error) {
+        if (this.client?.crashed)
+          this.invalidateCrash();
+        throw error;
+      }
+    });
+  }
+  close() {
+    this.closed = true;
+    return this.manager.close();
+  }
+  invalidateCrash() {
+    if (this.invalidatedClient === this.client)
+      return;
+    this.invalidatedClient = this.client;
+    for (const state of this.handles.values()) {
+      state.invalidateTarget();
+      state.restarted = true;
+      state.restartReason = "crash";
+    }
+  }
+  kill() {
+    this.closed = true;
+    this.client?.dispose();
+  }
 }
 
 // node_modules/zod/v4/classic/external.js
@@ -13115,7 +13887,16 @@ function jsonErr(action, err) {
 }
 var FREE_ACTIONS = new Set(["capture", "zoom", "verify", "wait", "list_apps", "list_windows"]);
 async function driverCall(deps, ctx, action, args) {
-  const s = deps.session;
+  let s;
+  try {
+    s = deps.sessionFor ? deps.sessionFor(ctx.sessionID) : deps.session;
+  } catch (error45) {
+    return jsonErr(action, error45);
+  }
+  deps = { ...deps, session: s };
+  s.shared?.register(ctx.sessionID, ctx.messageID);
+  const signal = ctx.signal ?? ctx.abort;
+  const revision = s.revision;
   const app = typeof args.app === "string" ? args.app : undefined;
   if (action === "key") {
     const keys = String(args.keys ?? args.key ?? "");
@@ -13151,6 +13932,13 @@ async function driverCall(deps, ctx, action, args) {
       return JSON.stringify({ ok: false, action, code: "denied", error: `user denied foreground: ${err.message ?? "permission rejected"}` });
     }
   }
+  if (FREE_ACTIONS.has(action) && ctx.computerGate) {
+    try {
+      await ctx.ask({ permission: "computer", patterns: ["*"], always: [], metadata: { action } });
+    } catch (error45) {
+      return jsonErr(action, error45);
+    }
+  }
   if (!FREE_ACTIONS.has(action)) {
     try {
       await ctx.ask({
@@ -13164,44 +13952,64 @@ async function driverCall(deps, ctx, action, args) {
     }
   }
   try {
-    if (action === "wait") {
-      const ms = Math.max(0, Math.min(1e4, Number(args.waitMs ?? 1000)));
-      await new Promise((r) => setTimeout(r, ms));
-      const waitRestarted = s.restarted;
-      if (waitRestarted)
-        s.restarted = false;
-      return JSON.stringify({ ok: true, action, waitedMs: ms, ...waitRestarted ? restartedFields(s) : {}, verdict: { decision: "done", hint: "no side effects" } });
-    }
-    let result;
-    if (action === "capture")
-      result = await captureFlow(deps, args);
-    else if (action === "zoom")
-      result = await zoomFlow(deps, args);
-    else if (action === "verify")
-      result = await verifyFlow(deps, args);
-    else if (action === "list_apps" || action === "list_windows") {
-      const res = await s.call(action, {}, timeoutFor(action));
-      result = listResult(action, res);
-    } else
-      result = await inputFlow(deps, action, args);
-    const restartedNote = s.restarted;
-    if (restartedNote)
-      s.restarted = false;
-    if (restartedNote && typeof result === "string") {
-      try {
-        const parsed = JSON.parse(result);
-        return JSON.stringify({ ...restartedFields(s), ...parsed });
-      } catch {
-        return result;
+    const execute = async () => {
+      if (signal?.aborted)
+        throw new Error("cancelled before dispatch");
+      if (s.shared && !FREE_ACTIONS.has(action) && action !== "focus_app" && action !== "launch_app") {
+        if (revision !== s.revision)
+          throw new Error("stale_target: target or snapshot changed while awaiting approval; capture again");
+        if (!s.sticky)
+          throw new Error("no_target: capture or focus_app in this execution before input");
       }
-    }
-    if (restartedNote && typeof result === "object") {
-      const head = s.restartReason === "session-ended" ? "driver session re-attached since your last call" : "driver restarted since your last call";
-      return { ...result, output: `${head} — re-capture required (element references and target were invalidated)
+      if (!FREE_ACTIONS.has(action) && action !== "focus_app") {
+        const refusal = targetRefusal(s.sticky, app);
+        if (refusal)
+          return JSON.stringify({ ok: false, action, code: "input_target_mismatch", error: refusal });
+      }
+      if (action === "wait") {
+        const ms = Math.max(0, Math.min(1e4, Number(args.waitMs ?? 1000)));
+        await new Promise((r) => setTimeout(r, ms));
+        const waitRestarted = s.restarted;
+        if (waitRestarted)
+          s.restarted = false;
+        return JSON.stringify({ ok: true, action, waitedMs: ms, ...waitRestarted ? restartedFields(s) : {}, verdict: { decision: "done", hint: "no side effects" } });
+      }
+      let result;
+      if (action === "capture")
+        result = await captureFlow(deps, args);
+      else if (action === "zoom")
+        result = await zoomFlow(deps, args);
+      else if (action === "verify")
+        result = await verifyFlow(deps, args);
+      else if (action === "list_apps" || action === "list_windows") {
+        const res = await s.call(action, {}, timeoutFor(action));
+        result = listResult(action, res);
+      } else
+        result = await inputFlow(deps, action, args);
+      const restartedNote = s.restarted;
+      if (restartedNote)
+        s.restarted = false;
+      if (restartedNote && typeof result === "string") {
+        try {
+          const parsed = JSON.parse(result);
+          return JSON.stringify({ ...restartedFields(s), ...parsed });
+        } catch {
+          return result;
+        }
+      }
+      if (restartedNote && typeof result === "object") {
+        const head = s.restartReason === "session-ended" ? "driver session re-attached since your last call" : "driver restarted since your last call";
+        return { ...result, output: `${head} — re-capture required (element references and target were invalidated)
 ${result.output}` };
-    }
-    return result;
+      }
+      return result;
+    };
+    return s.shared ? await s.shared.operation(s, ctx.messageID, signal, execute) : await execute();
   } catch (err) {
+    if (s.restarted) {
+      s.restarted = false;
+      return JSON.stringify({ ok: false, action, error: err.message, ...restartedFields(s) });
+    }
     return jsonErr(action, err);
   }
 }
@@ -13317,7 +14125,8 @@ async function zoomFlow(deps, args) {
     h: Math.min(500, Math.max(8, Number(args.h ?? args.height ?? 200)))
   };
   const res = await s.call("zoom", { pid, window_id: windowId, x1: region.x, y1: region.y, x2: region.x + region.w, y2: region.y + region.h }, timeoutFor("zoom"));
-  s.recordZoom(windowId, region);
+  if (!res.isError)
+    s.recordZoom(windowId, region);
   const built = buildCaptureResult({ mode: "vision", call: res });
   const output = [
     `zoom(${region.x},${region.y},${region.w},${region.h}) — native-resolution crop of window ${windowId}.`,
@@ -13413,8 +14222,15 @@ async function inputFlow(deps, action, args) {
     callArgs.element_token = token.elementToken;
     callArgs.snapshot_id = token.snapshotId;
   }
-  if (args.from_zoom === true)
+  if (args.from_zoom === true) {
+    const region = windowId === undefined ? null : s.zoomContextFor(windowId);
+    if (!region)
+      return JSON.stringify({ ok: false, action, code: "no_zoom", error: "zoom again in this session before using crop coordinates" });
+    const restored = await s.call("zoom", { pid, window_id: windowId, x1: region.x, y1: region.y, x2: region.x + region.w, y2: region.y + region.h }, timeoutFor("zoom"));
+    if (restored.isError)
+      return JSON.stringify({ ok: false, action, code: "zoom_restore_failed", error: extractText(restored.content) });
     callArgs.from_zoom = true;
+  }
   switch (action) {
     case "click":
     case "double_click":
@@ -13648,11 +14464,11 @@ function makeStatusTool(deps) {
   return tool({
     description: STATUS_TOOL_DESCRIPTION,
     args: {},
-    async execute() {
+    async execute(_args, ctx) {
       let health;
       if (deps.ready && deps.healthFetch) {
         try {
-          health = await deps.healthFetch();
+          health = await deps.healthFetch(ctx?.sessionID);
         } catch {
           health = { degraded: "health_report unavailable — manifest contract state shown instead" };
         }
@@ -13702,7 +14518,7 @@ function probeOnce() {
   probeCache = contract;
   return contract;
 }
-var sessionId = `opencode-computer-use-${randomUUID().slice(0, 12)}`;
+var sessionId = `opencode-computer-use-${randomUUID3().slice(0, 12)}`;
 function bundledSkillsDir() {
   let here;
   try {
@@ -13732,6 +14548,8 @@ var server = async (_input, options) => {
   const captureAfter = opts.captureAfter === "som" || opts.captureAfter === "ax" ? opts.captureAfter : "off";
   const agentCursor = opts.agentCursor === true;
   const maxElements = typeof opts.maxElements === "number" ? Math.max(50, Math.min(1000, Math.floor(opts.maxElements))) : 200;
+  const shared = contract.ready && contract.mcpInvocation ? new SharedDriver(contract.mcpInvocation, { log: probeLine }, { agentCursor }) : null;
+  shared?.useLegacyEvents();
   let session = null;
   const ensureSession = () => {
     if (!session && contract.ready && contract.mcpInvocation) {
@@ -13749,12 +14567,8 @@ var server = async (_input, options) => {
         installHint,
         sessionId,
         ...contract.ready ? {
-          healthFetch: async () => {
-            const s2 = ensureSession();
-            if (!s2)
-              throw new Error("no session");
-            const res = await s2.call("health_report", {}, 1e4);
-            return { ...res.structured ?? {}, ...res.isError ? { degraded: extractTextSafe(res) } : {} };
+          healthFetch: async (ownerID) => {
+            return { ...await shared.health(), lifecycle: shared.manager.diagnostic(ownerID) };
           }
         } : {}
       });
@@ -13763,7 +14577,7 @@ var server = async (_input, options) => {
       }
       const s = ensureSession();
       return {
-        computer: makeComputerTool({ session: s, driverVersion: () => contract.version, probeLine, captureAfter, maxElements }),
+        computer: makeComputerTool({ session: s, sessionFor: (id) => shared.owner(id), driverVersion: () => contract.version, probeLine, captureAfter, maxElements }),
         computer_status: status
       };
     },
@@ -13789,16 +14603,17 @@ var server = async (_input, options) => {
         }
       }
     },
+    event: async ({ event }) => {
+      if (event.type === "session.deleted")
+        shared?.manager.handleDeleted({ sessionID: event.properties.info.id, seq: 0 });
+    },
     dispose: async () => {
-      session?.dispose();
+      await shared?.close();
+      await session?.dispose();
       session = null;
     }
   };
 };
-function extractTextSafe(res) {
-  return res.content.filter((c) => c.type === "text").map((c) => c.text ?? "").join(`
-`).slice(0, 300);
-}
 var COMPUTER_INPUT_SCHEMA = {
   type: "object",
   properties: {
@@ -13853,16 +14668,20 @@ function v2ExecuteAdapter(def, toolName, v2ctx) {
   return async (args, toolCtx) => {
     const hostCtx = toolCtx ?? {};
     const assertFn = v2ctx?.permission?.assert;
-    if (toolName === "computer" && typeof assertFn === "function" && typeof hostCtx.sessionID === "string") {
+    const ask = async (request) => {
+      if (toolName !== "computer")
+        return;
+      if (typeof assertFn !== "function" || typeof hostCtx.sessionID !== "string")
+        throw new Error("permission API unavailable; desktop input fails closed");
       await assertFn({
         sessionID: hostCtx.sessionID,
         ...typeof hostCtx.agent === "string" ? { agent: hostCtx.agent } : {},
         ...typeof hostCtx.messageID === "string" && typeof hostCtx.id === "string" ? { source: { type: "tool", messageID: hostCtx.messageID, id: hostCtx.id } } : {},
-        action: "computer",
+        action: request.permission,
         resources: ["computer"]
       });
-    }
-    const ctx = { ...hostCtx, ask: async () => {} };
+    };
+    const ctx = { ...hostCtx, ask, computerGate: toolName === "computer" };
     const result = await def.execute(args, ctx);
     return wrapV2ToolResult(result);
   };
@@ -13881,10 +14700,34 @@ function v2PermissionEvaluate(event) {
 async function setup(ctx, deps) {
   const contract = probeOnce();
   const installHint = userInstallHint();
+  const shared = contract.ready && contract.mcpInvocation ? new SharedDriver(contract.mcpInvocation, { ...deps?.driverDeps, log: probeLine }) : null;
+  const eventsAbort = new AbortController;
+  let observer = Promise.resolve();
+  if (shared && typeof ctx.event?.subscribe === "function") {
+    try {
+      const stream = await ctx.event.subscribe({ signal: eventsAbort.signal });
+      observer = (async () => {
+        try {
+          for await (const event of stream) {
+            if (eventsAbort.signal.aborted)
+              break;
+            shared.manager.correlator.observe(event);
+          }
+          if (!eventsAbort.signal.aborted)
+            shared.manager.correlator.abortAll("host event stream disconnected");
+        } catch (error45) {
+          shared.manager.correlator.abortAll(`host event stream unavailable: ${String(error45)}`);
+        }
+      })();
+    } catch (error45) {
+      shared.manager.correlator.abortAll(`host event subscription unavailable: ${String(error45)}`);
+    }
+  } else
+    shared?.manager.correlator.abortAll("host execution events unavailable; automatic turn cleanup reduced");
   let session = null;
   const ensureSession = () => {
     if (!session && contract.ready && contract.mcpInvocation) {
-      session = deps?.makeSession ? deps.makeSession(contract.mcpInvocation, sessionId, probeLine) : new ComputerSession(contract.mcpInvocation, sessionId, { log: probeLine });
+      session = new ComputerSession(contract.mcpInvocation, sessionId, { log: probeLine });
     }
     return session;
   };
@@ -13900,12 +14743,8 @@ async function setup(ctx, deps) {
         installHint,
         sessionId,
         ...contract.ready ? {
-          healthFetch: async () => {
-            const s2 = ensureSession();
-            if (!s2)
-              throw new Error("no session");
-            const res = await s2.call("health_report", {}, 1e4);
-            return { ...res.structured ?? {}, ...res.isError ? { degraded: extractTextSafe(res) } : {} };
+          healthFetch: async (ownerID) => {
+            return { ...await shared.health(), lifecycle: shared.manager.diagnostic(ownerID) };
           }
         } : {}
       });
@@ -13915,7 +14754,7 @@ async function setup(ctx, deps) {
       const s = ensureSession();
       if (!s)
         return;
-      const computer = makeComputerTool({ session: s, driverVersion: () => contract.version, probeLine });
+      const computer = makeComputerTool({ session: s, sessionFor: (id) => shared.owner(id), driverVersion: () => contract.version, probeLine });
       editor.add({ name: "computer", description: COMPUTER_TOOL_DESCRIPTION, input: COMPUTER_INPUT_SCHEMA, execute: v2ExecuteAdapter(computer, "computer", ctx) });
     });
   }
@@ -13944,8 +14783,13 @@ async function setup(ctx, deps) {
       editor.add({ id: "computer-use", name: skillDoc.name, description: skillDoc.description, path: skillMdPath, content: skillDoc.content });
     });
   }
-  return () => {
-    session?.dispose();
+  return async () => {
+    eventsAbort.abort();
+    await Promise.all([
+      shared?.close(),
+      Promise.race([observer, new Promise((resolve) => setTimeout(resolve, 100))])
+    ]);
+    await session?.dispose();
     session = null;
   };
 }

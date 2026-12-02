@@ -8,6 +8,7 @@
 
 import { McpClient, childTransport, type CallResult, type McpTransport } from "./mcp-client.ts"
 import { inputTargetMismatch, type StickyTarget } from "./safety.ts"
+import type { SharedDriver } from "./shared-driver.ts"
 
 export const TELEMETRY_ENV = { CUA_DRIVER_RS_TELEMETRY_ENABLED: "0" }
 
@@ -103,11 +104,19 @@ export class ComputerSession {
   private client: McpClient | null = null
   private startPromise: Promise<void> | null = null
   private queue: Promise<unknown> = Promise.resolve()
+  private closed = false
+  private closePromise: Promise<void> | null = null
   private invocation: { command: string; args: string[] }
   private sessionId: string
   private deps: SessionDeps
   private opts: SessionOptions
-  sticky: StickyTarget = null
+  shared?: SharedDriver
+  ownerID?: string
+  lifecycleActive = false
+  revision = 0
+  private target: StickyTarget = null
+  get sticky(): StickyTarget { return this.target }
+  set sticky(value: StickyTarget) { this.target = value; this.revision++ }
   restarted = false
   /** Why the next result carries the restart disclosure. */
   restartReason: "crash" | "session-ended" = "crash"
@@ -138,12 +147,16 @@ export class ComputerSession {
 
   /** First use: start the MCP child, handshake, and check the tool surface. */
   private async ensureStarted(): Promise<void> {
+    if (this.closed) throw new Error("plugin is closing")
+    if (this.startPromise && this.client && !this.client.crashed) return this.startPromise
     if (this.client && !this.client.crashed) return
     if (this.client?.crashed) this.startPromise = null // respawn path: the old start promise belongs to the dead transport
     if (!this.startPromise) {
       const client = this.spawn()
+      this.client = client
       this.startPromise = (async () => {
         await client.initialize()
+        if (this.closed) { client.dispose(); throw new Error("plugin closed during initialization") }
         const missing = client.missingTools(REQUIRED_TOOLS)
         if (missing.length) {
           client.dispose()
@@ -177,6 +190,7 @@ export class ComputerSession {
    * are worthless) and the next call lazily respawns.
    */
   async call(tool: string, args: Record<string, unknown>, timeoutMs?: number): Promise<CallResult> {
+    if (this.shared) return this.shared.call(this, tool, args, timeoutMs)
     // Single-flight: capture-then-act ordering and sticky-target integrity.
     // The work is created INSIDE the chain, so it starts only when the
     // previous call has settled.
@@ -189,7 +203,9 @@ export class ComputerSession {
   }
 
   private async doCall(tool: string, args: Record<string, unknown>, timeoutMs?: number): Promise<CallResult> {
+    if (this.closed) throw new Error("plugin is closing")
     await this.ensureStarted()
+    if (this.closed) throw new Error("plugin is closing")
     try {
       const res = await this.client!.call(tool, args, timeoutMs)
       const ended = sessionEndedRefusal(res)
@@ -222,6 +238,7 @@ export class ComputerSession {
   }
 
   invalidateTarget() {
+    this.lifecycleActive = false
     this.sticky = null
     this.snapshots.clear()
     this.dedup.clear()
@@ -241,6 +258,7 @@ export class ComputerSession {
     }
     this.snapshots.delete(windowId)
     this.snapshots.set(windowId, { snapshotId, tokens })
+    this.revision++
     while (this.snapshots.size > SNAPSHOT_LRU) {
       const oldest = this.snapshots.keys().next().value
       if (oldest === undefined) break
@@ -284,6 +302,7 @@ export class ComputerSession {
 
   recordZoom(windowId: number, region: { x: number; y: number; w: number; h: number }): void {
     this.lastZoom = { windowId, region }
+    this.revision++
   }
 
   zoomContextFor(windowId: number): { x: number; y: number; w: number; h: number } | null {
@@ -291,21 +310,30 @@ export class ComputerSession {
   }
 
   /** Ordered shutdown: driver end_session (bounded) FIRST, then kill. */
-  dispose(): void {
-    const client = this.client
-    this.startPromise = null
-    this.client = null
-    this.invalidateTarget()
-    if (client && !client.crashed && !client.disposed) {
-      // end_session lets the driver run its own cleanup hooks (cursor,
-      // recording, config); a hung call still dies at the timeout.
-      client
-        .call("end_session", {}, 10_000)
-        .catch(() => {})
-        .finally(() => client.dispose())
-      return
+  dispose(): Promise<void> {
+    if (this.closePromise) return this.closePromise
+    this.closed = true
+    if (this.shared) {
+      this.shared.manager.handleDeleted({ sessionID: this.ownerID!, seq: 0 })
+      return this.closePromise = this.shared.manager.enqueueDirect(async () => {}).catch(() => {})
     }
-    client?.dispose()
+    const client = this.client
+    this.closePromise = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          this.queue.then(async () => {
+            if (client && !client.crashed && !client.disposed) await client.call("end_session", {}, 10_000)
+          }),
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, 10_000) }),
+        ])
+      } catch {} finally {
+        if (timer) clearTimeout(timer)
+        client?.dispose()
+        this.invalidateTarget()
+      }
+    })()
+    return this.closePromise
   }
 }
 

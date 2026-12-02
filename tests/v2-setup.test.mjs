@@ -48,7 +48,7 @@ function scriptedTransport({ tools = REQUIRED_TOOLS, calls = {} } = {}) {
   t.order = []
   t.script = {
     initialize: () => ({ serverInfo: { name: "cua-driver", version: "0.28.2" } }),
-    "tools/list": () => ({ tools: tools.map((name) => ({ name })) }),
+    "tools/list": () => ({ tools: tools.map((name) => ({ name, inputSchema: { type: "object", properties: ["list_apps", "list_windows", "get_accessibility_tree", "bring_to_front"].includes(name) ? {} : { session: { type: "string" } }, additionalProperties: false } })) }),
     "tools/call": (p) => {
       t.order?.push(p.name)
       return calls[p.name]?.(p.arguments) ?? { content: [{ type: "text", text: "ok" }] }
@@ -62,11 +62,11 @@ function fakeSessionFactory(overrides = {}) {
   const transports = []
   return {
     transports,
-    makeSession: (invocation, sessionId, log) => {
+    driverDeps: { spawnTransport: (command, args) => {
       const t = overrides.makeTransport ? overrides.makeTransport() : scriptedTransport(overrides)
-      transports.push({ invocation, sessionId, t })
-      return new ComputerSession(invocation, sessionId, { spawnTransport: () => t, ...(log ? { log } : {}) })
-    },
+      transports.push({ invocation: { command, args }, t })
+      return t
+    } },
   }
 }
 
@@ -84,6 +84,11 @@ function mockV2Ctx() {
     skillAdds,
     asserts,
     ctx: {
+      event: { subscribe: ({ signal }) => (async function* () {
+        yield { id: "start", type: "session.execution.started", durable: { aggregateID: "ses_1", seq: 1 }, data: { sessionID: "ses_1" } }
+        yield { id: "step", type: "session.step.started", durable: { aggregateID: "ses_1", seq: 2 }, data: { sessionID: "ses_1", assistantMessageID: "msg_1" } }
+        if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }))
+      })() },
       tool: {
         transform: async (cb) => cb({ add: (def) => added.push(def) }),
       },
@@ -128,7 +133,7 @@ test("1.1 wired ready: editor adds computer + computer_status with JSON Schema c
   _testInjectProbe(READY_PROBE)
   const rig = mockV2Ctx()
   const factory = fakeSessionFactory()
-  const cleanup = await setup(rig.ctx, { makeSession: factory.makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: factory.driverDeps })
   try {
     assert.deepEqual(rig.added.map((d) => d.name).sort(), ["computer", "computer_status"])
     const computer = byName(rig.added, "computer")
@@ -143,7 +148,7 @@ test("1.1 wired ready: editor adds computer + computer_status with JSON Schema c
     assert.equal(typeof computer.execute, "function")
     assert.equal(typeof status.execute, "function")
   } finally {
-    cleanup()
+    await cleanup()
   }
 })
 
@@ -159,7 +164,7 @@ test("1.1 wired not-ready: editor adds computer_status only (guide mode)", async
     assert.equal(payload.ready, false)
     assert.match(payload.remediation, /cua-driver is not installed|install/i)
   } finally {
-    cleanup()
+    await cleanup()
   }
 })
 
@@ -191,7 +196,7 @@ function evalDecision(rig, event) {
 test("1.2 default-ask: computer input requests with no explicit rule evaluate to ask", async () => {
   _testInjectProbe(READY_PROBE)
   const rig = mockV2Ctx()
-  const cleanup = await setup(rig.ctx, { makeSession: fakeSessionFactory().makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: fakeSessionFactory().driverDeps })
   try {
     assert.equal(rig.evaluateHooks.length, 1, "one evaluate hook registered")
     // observed PermissionEvaluation shape: top-level mutable `effect`
@@ -205,14 +210,14 @@ test("1.2 default-ask: computer input requests with no explicit rule evaluate to
     const e4 = evalDecision(rig, { source: { type: "tool", messageID: "m", id: "computer" } })
     assert.equal(e4.effect, "ask")
   } finally {
-    cleanup()
+    await cleanup()
   }
 })
 
 test("1.2 explicit rules pass through: user allow/deny is never overwritten", async () => {
   _testInjectProbe(READY_PROBE)
   const rig = mockV2Ctx()
-  const cleanup = await setup(rig.ctx, { makeSession: fakeSessionFactory().makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: fakeSessionFactory().driverDeps })
   try {
     assert.equal(evalDecision(rig, { action: "computer", effect: "allow" }).effect, "allow")
     assert.equal(evalDecision(rig, { action: "computer", effect: "deny" }).effect, "deny")
@@ -220,7 +225,7 @@ test("1.2 explicit rules pass through: user allow/deny is never overwritten", as
     const other = evalDecision(rig, { action: "bash", effect: "allow" })
     assert.equal(other.effect, "allow")
   } finally {
-    cleanup()
+    await cleanup()
   }
 })
 
@@ -228,18 +233,18 @@ test("1.2 hard-block precedence: a blocked combo is refused even when evaluate a
   _testInjectProbe(READY_PROBE)
   const rig = mockV2Ctx()
   const factory = fakeSessionFactory()
-  const cleanup = await setup(rig.ctx, { makeSession: factory.makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: factory.driverDeps })
   try {
     const allow = { action: "computer", effect: "allow" }
     evalDecision(rig, allow) // gate says allow (explicit-rule shape)
     const computer = byName(rig.added, "computer")
-    const r = JSON.parse((await computer.execute({ action: "key", keys: "win+l" }, {})).content)
+    const r = JSON.parse((await computer.execute({ action: "key", keys: "win+l" }, { sessionID: "ses_1", messageID: "msg_1" })).content)
     assert.equal(r.ok, false)
     assert.match(r.error, /blocked key combo/)
-    const dispatched = factory.transports[0].t.written.filter((m) => m.method === "tools/call")
+    const dispatched = factory.transports.flatMap(({ t }) => t.written.filter((m) => m.method === "tools/call"))
     assert.equal(dispatched.length, 0, "hard-blocked input never reaches the driver — upstream of any approval")
   } finally {
-    cleanup()
+    await cleanup()
   }
 })
 
@@ -247,7 +252,7 @@ test("1.2 assert wiring: computer execute routes through ctx.permission.assert w
   _testInjectProbe(READY_PROBE)
   const rig = mockV2Ctx()
   const factory = fakeSessionFactory()
-  const cleanup = await setup(rig.ctx, { makeSession: factory.makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: factory.driverDeps })
   try {
     const computer = byName(rig.added, "computer")
     await computer.execute({ action: "list_apps" }, { sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "computer" })
@@ -265,7 +270,7 @@ test("1.2 assert wiring: computer execute routes through ctx.permission.assert w
     await computer.execute({ action: "list_apps" }, {})
     assert.equal(rig.asserts.length, 1, "drifted host context skips the assert")
   } finally {
-    cleanup()
+    await cleanup()
   }
 })
 
@@ -274,7 +279,7 @@ test("1.2 assert wiring: computer execute routes through ctx.permission.assert w
 test("1.3 wired: skill transform registers the bundled SKILL.md as a full Skill.Info", async () => {
   _testInjectProbe(READY_PROBE)
   const rig = mockV2Ctx()
-  const cleanup = await setup(rig.ctx, { makeSession: fakeSessionFactory().makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: fakeSessionFactory().driverDeps })
   try {
     assert.equal(rig.skillAdds.length, 1)
     const skill = rig.skillAdds[0]
@@ -284,7 +289,7 @@ test("1.3 wired: skill transform registers the bundled SKILL.md as a full Skill.
     assert.match(skill.description, /Desktop GUI automation/, "frontmatter description parsed (scope constraint)")
     assert.ok(skill.content.includes("# "), "content is the SKILL.md body (frontmatter stripped)")
   } finally {
-    cleanup()
+    await cleanup()
   }
 })
 
@@ -302,10 +307,10 @@ test("1.4 cleanup drives the session: end_session before kill, same ordering as 
   _testInjectProbe(READY_PROBE)
   const rig = mockV2Ctx()
   const factory = fakeSessionFactory()
-  const cleanup = await setup(rig.ctx, { makeSession: factory.makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: factory.driverDeps })
   // exercise the session (free action, no approval) so the child exists
   const computer = byName(rig.added, "computer")
-  await computer.execute({ action: "list_apps" }, {})
+  await computer.execute({ action: "list_apps" }, { sessionID: "ses_1", messageID: "msg_1" })
   const t = factory.transports[0].t
   assert.ok(t.written.some((m) => m.method === "tools/call"), "child spawned and exercised")
   cleanup()
@@ -330,13 +335,13 @@ test("1.5 wrapper shape (observed): string results keep { content: string }; cap
       list_apps: () => ({ content: [{ type: "text", text: "- Notepad (pid 11)" }] }),
     },
   })
-  const cleanup = await setup(rig.ctx, { makeSession: factory.makeSession })
+  const cleanup = await setup(rig.ctx, { driverDeps: factory.driverDeps })
   try {
     const computer = byName(rig.added, "computer")
-    const list = await computer.execute({ action: "list_apps" }, {})
+    const list = await computer.execute({ action: "list_apps" }, { sessionID: "ses_1", messageID: "msg_1" })
     assert.equal(typeof list.content, "string", "string result stays a plain content string")
     assert.deepEqual(Object.keys(list).sort(), ["content"], "no extra keys on plain results")
-    const cap = await computer.execute({ action: "capture", pid: 11, window_id: 110, mode: "vision" }, {})
+    const cap = await computer.execute({ action: "capture", pid: 11, window_id: 110, mode: "vision" }, { sessionID: "ses_1", messageID: "msg_1" })
     assert.ok(Array.isArray(cap.content), "capture result content is the observed Tool.Content array")
     assert.equal(cap.content[0].type, "text")
     assert.equal(typeof cap.content[0].text, "string")
@@ -346,6 +351,6 @@ test("1.5 wrapper shape (observed): string results keep { content: string }; cap
     assert.match(files[0].uri, /^data:image\/png;base64,/, "V1 data-URL attachment maps url → uri")
     assert.equal(cap.attachments, undefined, "no non-observed top-level attachments key")
   } finally {
-    cleanup()
+    await cleanup()
   }
 })

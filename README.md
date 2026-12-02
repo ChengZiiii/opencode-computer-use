@@ -106,6 +106,33 @@ computer(action=capture, mode="ax")              # element list only — cheapes
   fails closed (`stale_snapshot`) instead of landing on whatever now sits at
   that index. After a driver restart the first result says so.
 
+### Session ownership and cleanup
+
+One driver process is shared by the host, but each OpenCode session has its
+own private driver label, target, snapshot tokens, zoom and screenshot dedup
+state. Complete operations run FIFO; permission prompts do not hold the
+desktop-operation slot. Waiting work expires after 30 seconds.
+
+On v2, observed execution success, failure or interruption schedules named
+cleanup after in-flight work settles. The shared process stays alive; the
+next execution starts its lifecycle lazily. **Capture again before input in
+a new execution**: old targets and element references are discarded. Session
+deletion releases only that session. Plugin unload rejects new work and
+closes the shared process under one ten-second shutdown deadline. There is
+no default idle process shutdown timer.
+
+Automatic turn cleanup requires the full durable event stream and an exact
+message-to-execution join. Missing events, sequence gaps or disconnection
+fail desktop dispatch closed rather than guessing an owner; status remains
+available. V1 has no reliable execution correlation: it retains session-local
+state and deletion/unload cleanup, but reports reduced automatic turn cleanup.
+
+This is **not separate desktops**. All sessions still operate the same real
+applications; another session or a person can change a window and stale its
+references. Recapture before acting on changed state. These lifecycle choices
+borrow from Hermes and Codex integrations, not their backend-specific APIs or
+a promise of identical capabilities.
+
 ### On screenshot resolution
 
 Captures ask the driver to cap the screenshot's long edge at ~1568 logical

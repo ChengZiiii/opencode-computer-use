@@ -17,7 +17,8 @@ import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
 import { resolveDriverCmd, userInstallHint } from "./src/driver-resolve.ts"
 import { checkContract, type ContractResult } from "./src/contract.ts"
-import { ComputerSession } from "./src/session.ts"
+import { ComputerSession, type SessionDeps } from "./src/session.ts"
+import { SharedDriver } from "./src/shared-driver.ts"
 import { makeComputerTool, makeStatusTool, ACTIONS, ACTION_DESC, COMPUTER_TOOL_DESCRIPTION, STATUS_TOOL_DESCRIPTION } from "./src/tool.ts"
 
 const probing = () => process.env.OPENCODE_CU_PROBE === "1"
@@ -98,6 +99,9 @@ export const server: Plugin = async (_input, options) => {
   const agentCursor = opts.agentCursor === true
   const maxElements = typeof opts.maxElements === "number" ? Math.max(50, Math.min(1000, Math.floor(opts.maxElements))) : 200
 
+  const shared = contract.ready && contract.mcpInvocation ? new SharedDriver(contract.mcpInvocation, { log: probeLine }, { agentCursor }) : null
+  shared?.useLegacyEvents()
+
   // Lazy session: the MCP child spawns on the first computer tool call, not
   // at host startup (Windows Defender first-scan must never tax opencode boot).
   let session: ComputerSession | null = null
@@ -121,11 +125,8 @@ export const server: Plugin = async (_input, options) => {
         // manifest contract state on any failure).
         ...(contract.ready
           ? {
-              healthFetch: async () => {
-                const s = ensureSession()
-                if (!s) throw new Error("no session")
-                const res = await s.call("health_report", {}, 10000)
-                return { ...(res.structured ?? {}), ...(res.isError ? { degraded: extractTextSafe(res) } : {}) }
+              healthFetch: async (ownerID) => {
+                return { ...await shared!.health(), lifecycle: shared!.manager.diagnostic(ownerID) }
               },
             }
           : {}),
@@ -136,7 +137,7 @@ export const server: Plugin = async (_input, options) => {
       }
       const s = ensureSession()!
       return {
-        computer: makeComputerTool({ session: s, driverVersion: () => contract.version, probeLine, captureAfter, maxElements }),
+        computer: makeComputerTool({ session: s, sessionFor: (id) => shared!.owner(id), driverVersion: () => contract.version, probeLine, captureAfter, maxElements }),
         computer_status: status,
       }
     },
@@ -168,10 +169,14 @@ export const server: Plugin = async (_input, options) => {
       }
     },
 
+    event: async ({ event }) => {
+      if (event.type === "session.deleted") shared?.manager.handleDeleted({ sessionID: event.properties.info.id, seq: 0 })
+    },
     dispose: async () => {
+      await shared?.close()
       // Ordered: driver end_session (its own cleanup hooks) -> kill. Baked
       // into ComputerSession.dispose with a 10s bound.
-      session?.dispose()
+      await session?.dispose()
       session = null
     },
   }
@@ -210,6 +215,7 @@ type V2SkillEditor = {
   add?(skill: { id: string; name: string; description?: string; path: string; content: string; autoinvoke?: boolean }): unknown
 }
 type V2PluginContext = {
+  event?: { subscribe?(options: { signal: AbortSignal }): AsyncIterable<unknown> | Promise<AsyncIterable<unknown>> }
   tool?: {
     transform?(cb: (editor: V2ToolEditor) => void | Promise<void>): Promise<unknown>
   }
@@ -223,11 +229,10 @@ type V2PluginContext = {
 }
 
 // Test seam only: lets the wiring tests drive the setup-returned cleanup
-// against a fake-session factory (spawnTransport-injected ComputerSession)
-// without touching the real driver. Production hosts call setup(ctx) with one
-// argument and get the real lazy session.
+// against an injected transport without bypassing shared lifecycle ownership.
+// Production hosts call setup(ctx) with one argument.
 export type V2SetupDeps = {
-  makeSession?: (invocation: { command: string; args: string[] }, sessionId: string, log: (line: string) => void) => ComputerSession
+  driverDeps?: SessionDeps
 }
 
 // JSON Schema argument contract for the v2 `computer` registration (task 1.1):
@@ -318,18 +323,20 @@ function v2ExecuteAdapter(
     // Only the input-action tool gates (computer_status is read-only
     // diagnostics — unguarded in V1 too); only when the host context carries
     // the fields assert needs (shape drift → skip, never throw).
-    if (toolName === "computer" && typeof assertFn === "function" && typeof hostCtx.sessionID === "string") {
+    const ask = async (request: { permission: string }) => {
+      if (toolName !== "computer") return
+      if (typeof assertFn !== "function" || typeof hostCtx.sessionID !== "string") throw new Error("permission API unavailable; desktop input fails closed")
       await assertFn({
         sessionID: hostCtx.sessionID,
         ...(typeof hostCtx.agent === "string" ? { agent: hostCtx.agent } : {}),
         ...(typeof hostCtx.messageID === "string" && typeof hostCtx.id === "string"
           ? { source: { type: "tool", messageID: hostCtx.messageID, id: hostCtx.id } }
           : {}),
-        action: "computer",
+        action: request.permission,
         resources: ["computer"],
       })
     }
-    const ctx = { ...hostCtx, ask: async () => {} } as unknown as ToolContext
+    const ctx = { ...hostCtx, ask, computerGate: toolName === "computer" } as unknown as ToolContext
     const result = await def.execute(args as never, ctx)
     return wrapV2ToolResult(result)
   }
@@ -368,12 +375,32 @@ function v2PermissionEvaluate(event: unknown): void {
   }
 }
 
-export async function setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise<() => void> {
+export async function setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise<() => Promise<void>> {
   // Same startup probe as the V1 entry (task 1.1): local-only, network-free,
   // hard-timeout-bounded, process-cached — probeOnce() shares the cache with
   // the V1 path so the guarantees are unchanged (VH-2).
   const contract = probeOnce()
   const installHint = userInstallHint()
+
+  const shared = contract.ready && contract.mcpInvocation ? new SharedDriver(contract.mcpInvocation, { ...deps?.driverDeps, log: probeLine }) : null
+  const eventsAbort = new AbortController()
+  let observer: Promise<void> = Promise.resolve()
+  if (shared && typeof ctx.event?.subscribe === "function") {
+    try {
+      const stream = await ctx.event.subscribe({ signal: eventsAbort.signal })
+      observer = (async () => {
+        try {
+          for await (const event of stream) {
+            if (eventsAbort.signal.aborted) break
+            shared.manager.correlator.observe(event)
+          }
+          if (!eventsAbort.signal.aborted) shared.manager.correlator.abortAll("host event stream disconnected")
+        } catch (error) {
+          shared.manager.correlator.abortAll(`host event stream unavailable: ${String(error)}`)
+        }
+      })()
+    } catch (error) { shared.manager.correlator.abortAll(`host event subscription unavailable: ${String(error)}`) }
+  } else shared?.manager.correlator.abortAll("host execution events unavailable; automatic turn cleanup reduced")
 
   // Lazy session, disjoint instance from any V1 host process (a host loads one
   // entry or the other; the two entries never share mutable state). The child
@@ -381,9 +408,7 @@ export async function setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise<(
   let session: ComputerSession | null = null
   const ensureSession = () => {
     if (!session && contract.ready && contract.mcpInvocation) {
-      session = deps?.makeSession
-        ? deps.makeSession(contract.mcpInvocation, sessionId, probeLine)
-        : new ComputerSession(contract.mcpInvocation, sessionId, { log: probeLine })
+      session = new ComputerSession(contract.mcpInvocation, sessionId, { log: probeLine })
     }
     return session
   }
@@ -404,11 +429,8 @@ export async function setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise<(
         sessionId,
         ...(contract.ready
           ? {
-              healthFetch: async () => {
-                const s = ensureSession()
-                if (!s) throw new Error("no session")
-                const res = await s.call("health_report", {}, 10000)
-                return { ...(res.structured ?? {}), ...(res.isError ? { degraded: extractTextSafe(res) } : {}) }
+              healthFetch: async (ownerID) => {
+                return { ...await shared!.health(), lifecycle: shared!.manager.diagnostic(ownerID) }
               },
             }
           : {}),
@@ -417,7 +439,7 @@ export async function setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise<(
       if (!contract.ready) return // guide mode: the status surface is the ONLY registered tool
       const s = ensureSession()
       if (!s) return
-      const computer = makeComputerTool({ session: s, driverVersion: () => contract.version, probeLine })
+      const computer = makeComputerTool({ session: s, sessionFor: (id) => shared!.owner(id), driverVersion: () => contract.version, probeLine })
       editor.add({ name: "computer", description: COMPUTER_TOOL_DESCRIPTION, input: COMPUTER_INPUT_SCHEMA, execute: v2ExecuteAdapter(computer, "computer", ctx) })
     })
   }
@@ -459,8 +481,13 @@ export async function setup(ctx: V2PluginContext, deps?: V2SetupDeps): Promise<(
   // Dispose as the setup-returned cleanup (task 1.4): same teardown ordering
   // as the V1 dispose — driver end_session (its own cleanup hooks) first,
   // bounded grace, then kill; all baked into ComputerSession.dispose.
-  return () => {
-    session?.dispose()
+  return async () => {
+    eventsAbort.abort()
+    await Promise.all([
+      shared?.close(),
+      Promise.race([observer, new Promise<void>((resolve) => setTimeout(resolve, 100))]),
+    ])
+    await session?.dispose()
     session = null
   }
 }

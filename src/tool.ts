@@ -66,6 +66,7 @@ function timeoutFor(tool: string): number {
 
 export type ToolDeps = {
   session: ComputerSession
+  sessionFor?: (sessionID: string | undefined) => ComputerSession
   driverVersion: () => string | null
   probeLine?: (text: string) => void
   /** Policy: automatic post-input capture ("off" | "som" | "ax"). */
@@ -78,11 +79,17 @@ function jsonErr(action: string, err: unknown): string {
   return JSON.stringify({ ok: false, action, error: (err as Error).message ?? String(err) })
 }
 
-// Side-effect-free actions: no approval, no sticky target needed.
+// Side-effect-free actions skip the v1 input prompt; v2 still evaluates
+// the host's computer permission so an explicit deny covers reads too.
 const FREE_ACTIONS = new Set(["capture", "zoom", "verify", "wait", "list_apps", "list_windows"])
 
 async function driverCall(deps: ToolDeps, ctx: ToolContext, action: Action, args: Record<string, unknown>): Promise<string | { output: string; attachments?: Attachment[] }> {
-  const s = deps.session
+  let s: ComputerSession
+  try { s = deps.sessionFor ? deps.sessionFor(ctx.sessionID) : deps.session } catch (error) { return jsonErr(action, error) }
+  deps = { ...deps, session: s }
+  s.shared?.register(ctx.sessionID, ctx.messageID)
+  const signal = (ctx as unknown as { signal?: AbortSignal; abort?: AbortSignal }).signal ?? ctx.abort
+  const revision = s.revision
   const app = typeof args.app === "string" ? args.app : undefined
 
   // Hard-blocked destructive input runs BEFORE approval: an "always" grant
@@ -129,6 +136,10 @@ async function driverCall(deps: ToolDeps, ctx: ToolContext, action: Action, args
       return JSON.stringify({ ok: false, action, code: "denied", error: `user denied foreground: ${(err as Error).message ?? "permission rejected"}` })
     }
   }
+  if (FREE_ACTIONS.has(action) && (ctx as unknown as { computerGate?: boolean }).computerGate) {
+    try { await ctx.ask({ permission: "computer", patterns: ["*"], always: [], metadata: { action } }) }
+    catch (error) { return jsonErr(action, error) }
+  }
   if (!FREE_ACTIONS.has(action)) {
     try {
       await ctx.ask({
@@ -143,6 +154,16 @@ async function driverCall(deps: ToolDeps, ctx: ToolContext, action: Action, args
   }
 
   try {
+    const execute = async () => {
+    if (signal?.aborted) throw new Error("cancelled before dispatch")
+    if (s.shared && !FREE_ACTIONS.has(action) && action !== "focus_app" && action !== "launch_app") {
+      if (revision !== s.revision) throw new Error("stale_target: target or snapshot changed while awaiting approval; capture again")
+      if (!s.sticky) throw new Error("no_target: capture or focus_app in this execution before input")
+    }
+    if (!FREE_ACTIONS.has(action) && action !== "focus_app") {
+      const refusal = targetRefusal(s.sticky, app)
+      if (refusal) return JSON.stringify({ ok: false, action, code: "input_target_mismatch", error: refusal })
+    }
     if (action === "wait") {
       const ms = Math.max(0, Math.min(10000, Number(args.waitMs ?? 1000)))
       await new Promise((r) => setTimeout(r, ms))
@@ -176,7 +197,13 @@ async function driverCall(deps: ToolDeps, ctx: ToolContext, action: Action, args
       return { ...result, output: `${head} — re-capture required (element references and target were invalidated)\n${result.output}` }
     }
     return result
+    }
+    return s.shared ? await s.shared.operation(s, ctx.messageID, signal, execute) : await execute()
   } catch (err) {
+    if (s.restarted) {
+      s.restarted = false
+      return JSON.stringify({ ok: false, action, error: (err as Error).message, ...restartedFields(s) })
+    }
     return jsonErr(action, err)
   }
 }
@@ -320,7 +347,7 @@ async function zoomFlow(deps: ToolDeps, args: Record<string, unknown>): Promise<
   }
   // Driver contract: corner coordinates in resized-image pixels.
   const res = await s.call("zoom", { pid, window_id: windowId, x1: region.x, y1: region.y, x2: region.x + region.w, y2: region.y + region.h }, timeoutFor("zoom"))
-  s.recordZoom(windowId, region)
+  if (!res.isError) s.recordZoom(windowId, region)
   const built = buildCaptureResult({ mode: "vision", call: res })
   const output = [
     `zoom(${region.x},${region.y},${region.w},${region.h}) — native-resolution crop of window ${windowId}.`,
@@ -421,7 +448,15 @@ async function inputFlow(deps: ToolDeps, action: Action, args: Record<string, un
     callArgs.element_token = token.elementToken
     callArgs.snapshot_id = token.snapshotId
   }
-  if (args.from_zoom === true) callArgs.from_zoom = true
+  if (args.from_zoom === true) {
+    const region = windowId === undefined ? null : s.zoomContextFor(windowId)
+    if (!region) return JSON.stringify({ ok: false, action, code: "no_zoom", error: "zoom again in this session before using crop coordinates" })
+    // zoom is a strict no-session tool. Restore this owner's crop under the
+    // same operation lease before asking the driver to map crop coordinates.
+    const restored = await s.call("zoom", { pid, window_id: windowId, x1: region.x, y1: region.y, x2: region.x + region.w, y2: region.y + region.h }, timeoutFor("zoom"))
+    if (restored.isError) return JSON.stringify({ ok: false, action, code: "zoom_restore_failed", error: extractText(restored.content) })
+    callArgs.from_zoom = true
+  }
   switch (action) {
     case "click":
     case "double_click":
@@ -679,16 +714,16 @@ export function makeStatusTool(deps: {
   installHint: string
   sessionId: string
   /** Live health probe: returns the driver's health_report (or throws). */
-  healthFetch?: () => Promise<Record<string, unknown>>
+  healthFetch?: (sessionID?: string) => Promise<Record<string, unknown>>
 }) {
   return tool({
     description: STATUS_TOOL_DESCRIPTION,
     args: {},
-    async execute() {
+    async execute(_args, ctx) {
       let health: Record<string, unknown> | undefined
       if (deps.ready && deps.healthFetch) {
         try {
-          health = await deps.healthFetch()
+          health = await deps.healthFetch(ctx?.sessionID)
         } catch {
           health = { degraded: "health_report unavailable — manifest contract state shown instead" }
         }

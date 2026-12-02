@@ -36,6 +36,21 @@ Do NOT use when a better tool exists:
 - "What's on my screen right now?" without a task → ask what the user
   actually wants; do not wander the desktop.
 
+## Session boundaries
+
+Targets, snapshot tokens, zoom and screenshot dedup belong to the calling
+OpenCode session. On supported v2 hosts, execution completion, failure or
+interruption ends that execution's driver lifecycle after in-flight work.
+Begin the next execution with a fresh capture; never reuse old element
+references or assume the previous target is still selected. A shared driver
+process remains alive; there is no default idle shutdown timer.
+
+Sessions share the same physical desktop and applications, not isolated OS
+desktops. Other sessions or the user may change a window: recapture when
+state changes. Missing execution correlation on v2 fails control closed;
+use computer_status for diagnosis. V1 reports reduced automatic turn cleanup
+and cleans on session deletion or plugin unload instead.
+
 ## The canonical loop
 
 ```

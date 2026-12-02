@@ -69,21 +69,28 @@ export function childTransport(cmd: string, args: string[], env: Record<string, 
   }) as ChildProcessWithoutNullStreams
   let lineCb: ((line: string) => void) | null = null
   let exitCb: ((code: number | null) => void) | null = null
-  let buf = ""
-  const feed = (chunk: string) => {
-    buf += chunk
-    let idx: number
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, idx).replace(/\r$/, "")
-      buf = buf.slice(idx + 1)
-      if (line.trim() && lineCb) lineCb(line)
+  // Per-stream buffers: a stdout chunk and a stderr chunk must never share
+  // one partial-line buffer (interleaved halves would corrupt JSON lines).
+  const makeFeeder = () => {
+    let buf = ""
+    return (chunk: string) => {
+      buf += chunk
+      let idx: number
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, "")
+        buf = buf.slice(idx + 1)
+        if (line.trim() && lineCb) lineCb(line)
+      }
     }
   }
+  const feedOut = makeFeeder()
+  const feedErr = makeFeeder()
   child.stdout.setEncoding("utf8")
-  child.stdout.on("data", feed)
+  child.stdout.on("data", feedOut)
   child.stderr.setEncoding("utf8")
-  child.stderr.on("data", (d: string) => feed(d)) // some servers log JSON to stderr; harmless split
+  child.stderr.on("data", (d: string) => feedErr(d)) // some servers log JSON to stderr; harmless split
   child.on("exit", (code) => exitCb?.(code ?? null))
+  child.on("error", () => exitCb?.(-1)) // spawn/stream error ≡ exit (rejects in-flight)
   return {
     write: (line) => child.stdin.write(line + "\n"),
     pid: () => child.pid,
@@ -116,6 +123,10 @@ export class McpClient {
   private opts: { name: string; version: string; defaultTimeoutMs?: number }
   crashed = false
   serverTools: string[] = []
+  /** Advertised input schemas by tool name (null entry = not advertised). */
+  serverToolSchemas: Record<string, Record<string, unknown> | undefined> = {}
+  /** true once tools/list produced at least one inputSchema (schema gate UP). */
+  schemasAdvertised = false
   serverInfo: Record<string, unknown> | null = null
 
   constructor(transport: McpTransport, opts: { name: string; version: string; defaultTimeoutMs?: number }) {
@@ -161,7 +172,13 @@ export class McpClient {
       }, timeoutMs)
       timer.unref?.()
       this.pending.set(id, { resolve, reject, timer })
-      this.transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      try {
+        this.transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -182,10 +199,32 @@ export class McpClient {
     )) as { serverInfo?: Record<string, unknown> } | null
     this.serverInfo = result?.serverInfo ?? null
     this.notify("notifications/initialized")
-    const tools = (await this.request("tools/list", {}, timeoutMs)) as { tools?: Array<{ name?: unknown }> } | null
+    const tools = (await this.request("tools/list", {}, timeoutMs)) as
+      | { tools?: Array<{ name?: unknown; inputSchema?: Record<string, unknown> }> }
+      | null
     this.serverTools = Array.isArray(tools?.tools)
       ? tools!.tools.map((t) => String(t?.name ?? "")).filter(Boolean)
       : []
+    this.serverToolSchemas = {}
+    this.schemasAdvertised = false
+    for (const t of tools?.tools ?? []) {
+      const name = String(t?.name ?? "")
+      if (!name) continue
+      const schema = t?.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : undefined
+      this.serverToolSchemas[name] = schema
+      if (schema) this.schemasAdvertised = true
+    }
+  }
+
+  /**
+   * Schema gate: true only when the tool's ADVERTISED inputSchema carries a
+   * `session` property. absent schema / no properties ⇒ no injection
+   * (fail-soft); additionalProperties alone is NOT proof of lifecycle.
+   */
+  supportsSessionParam(tool: string): boolean {
+    const schema = this.serverToolSchemas[tool]
+    const props = schema?.properties
+    return !!props && typeof props === "object" && "session" in (props as Record<string, unknown>)
   }
 
   missingTools(required: string[]): string[] {
