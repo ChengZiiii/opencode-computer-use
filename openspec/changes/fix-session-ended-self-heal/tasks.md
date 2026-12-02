@@ -20,7 +20,7 @@
 
 ## 3. Live leg
 
-- [ ] 3.1 BOOKED (workspace D6): reproduce a driver-side `session_ended` on the real driver and observe the heal. The sandbox cannot reach it — the refusal is produced by the installed driver for a real lifecycle session, and spawning a second driver MCP client next to the live host's lease risks the user's running session. Re-run when the refusal next appears on the real host: the call must succeed and carry `restarted: true` with the re-attach note — verify: that tool result
+- [ ] 3.1 Host installation/acceptance remains pending; real-driver recovery is now verified (2026-12-02). An isolated `mcp --direct` child with its own lease safely reproduces the refusal: start a public label, read cursor position without a label, end the implicit session, read again → `session_ended`; restarting the public label does NOT heal it; `start_session {}` does. Corrected `doCall` to revive the failed call's `args.session`, or `{}` for implicit calls. A real `ComputerSession` → driver 0.28.2 run now passes end → automatic re-attach → cursor read (`isError:false`, `restartReason:session-ended`). No desktop input was sent. The former assertion that this leg cannot be reached safely was incorrect. `typecheck`, 81/81 tests (0 skipped), bundle, pack dry-run, and change validation pass. Actual OpenCode v2 sandbox installation and loaded-host result disclosure have NOT been rerun; installation caches still contain the older 0.5.0 bundle without self-heal, so source verification is not deployment or user acceptance.
 
 ## 4. Docs
 

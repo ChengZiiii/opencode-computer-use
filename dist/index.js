@@ -574,7 +574,8 @@ class ComputerSession {
         return res;
       this.deps.log?.(`driver session ended mid-call (${tool}): re-attaching and retrying once — ${ended}`);
       this.invalidateTarget();
-      await this.client.call("start_session", { session: this.sessionId }, 1e4);
+      const reviveArgs = typeof args.session === "string" ? { session: args.session } : {};
+      await this.client.call("start_session", reviveArgs, 1e4);
       this.restarted = true;
       this.restartReason = "session-ended";
       const again = await this.client.call(tool, args, timeoutMs);

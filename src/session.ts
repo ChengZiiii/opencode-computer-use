@@ -201,7 +201,11 @@ export class ComputerSession {
       // Everything the ended session minted is untrusted — clear it first.
       this.deps.log?.(`driver session ended mid-call (${tool}): re-attaching and retrying once — ${ended}`)
       this.invalidateTarget()
-      await this.client!.call("start_session", { session: this.sessionId }, 10_000)
+      // A public label does not select the transport's implicit session.
+      // Revive the session the refused call actually addressed, not the
+      // separate startup label (otherwise every unnamed retry stays ended).
+      const reviveArgs = typeof args.session === "string" ? { session: args.session } : {}
+      await this.client!.call("start_session", reviveArgs, 10_000)
       this.restarted = true
       this.restartReason = "session-ended"
       const again = await this.client!.call(tool, args, timeoutMs)

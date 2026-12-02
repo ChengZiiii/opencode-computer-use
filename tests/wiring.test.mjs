@@ -268,13 +268,40 @@ test("session_ended: re-attach and retry the SAME call once; target + tokens inv
     ["start_session", "set_agent_cursor_enabled", "click", "start_session", "click"],
   )
   assert.deepEqual(wire[4][1], args) // the retry is the same call with the same arguments
-  assert.deepEqual(wire[3][1], { session: "test-session" }) // re-attached under this run's own label
+  assert.deepEqual(wire[3][1], {}) // the unnamed call uses the transport's implicit session
   assert.equal(session.sticky, null)
   assert.equal(session.tokenFor(9, 1), null)
   assert.equal(session.restarted, true)
   assert.equal(session.restartReason, "session-ended")
   assert.ok(logs.some((l) => /driver session ended mid-call \(click\): re-attaching and retrying once/.test(l)))
   session.dispose()
+})
+
+test("session_ended revives the addressed lifecycle session, not the unrelated startup label", async () => {
+  for (const label of [undefined, "explicit-run"]) {
+    let ended = false
+    const revived = []
+    const { session } = fakeSession({
+      makeTransport: () => {
+        const t = scriptedTransport()
+        t.script["tools/call"] = ({ name, arguments: args }) => {
+          if (name === "start_session") {
+            revived.push(args)
+            if (args.session === label) ended = false
+            return { content: [] }
+          }
+          return ended ? endedResult() : { content: [{ type: "text", text: "ok" }] }
+        }
+        return t
+      },
+    })
+    await session.call("list_apps", {})
+    ended = true
+    const result = await session.call("get_cursor_position", label ? { session: label } : {})
+    assert.equal(result.content[0].text, "ok")
+    assert.deepEqual(revived, [{ session: "test-session" }, label ? { session: label } : {}])
+    session.dispose()
+  }
 })
 
 test("session_ended on a read-only call heals too, whichever placement the driver used", async () => {
